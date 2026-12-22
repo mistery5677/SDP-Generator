@@ -1,0 +1,9 @@
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="Decklink-API/Decklink-API.vcxproj" Id="9b9c25aa-fd16-4d64-8b12-8d567a32d343" />
+  <Project Path="SDP-Manager/SDP-Manager.csproj" Id="7ff0611a-de71-49a8-8238-4bc651329db9" />
+</Solution>
