@@ -46,12 +46,39 @@ namespace SdpManager.Decklink
     public struct FlowInfo
     {
         public long Id;
-        public int RawType;       // raw SDK value: match to the bmdDeckLinkIPFlowType constants
-        public int RawDirection;  // raw SDK value: match to the bmdDeckLinkIPFlowDirection constants
+        public int RawType;       // 0 = video, 1 = audio, 2 = ancillary (BMDIPFlowType)
+        public int RawDirection;  // 0 = output/sender, 1 = input/receiver (BMDIPFlowDirection)
+
+        public string TypeName
+        {
+            get
+            {
+                switch (RawType)
+                {
+                    case 0: return "video";
+                    case 1: return "audio";
+                    case 2: return "ancillary";
+                    default: return "type " + RawType;
+                }
+            }
+        }
+
+        public string DirectionName
+        {
+            get
+            {
+                switch (RawDirection)
+                {
+                    case 0: return "output (sender)";
+                    case 1: return "input (receiver)";
+                    default: return "direction " + RawDirection;
+                }
+            }
+        }
 
         public override string ToString()
         {
-            return "flow " + Id + " type=" + RawType + " direction=" + RawDirection;
+            return "flow " + Id + " - " + TypeName + ", " + DirectionName;
         }
     }
 
@@ -66,7 +93,7 @@ namespace SdpManager.Decklink
 
     internal static class Native
     {
-        const string Dll = "bmbridge"; // bmbridge.dll next to the exe, x64 build
+        const string Dll = "Decklink-API"; // Decklink-API.dll next to the exe, x64 build
 
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_init();
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void bm_shutdown();
@@ -78,6 +105,9 @@ namespace SdpManager.Decklink
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_get_sender_sdp(IntPtr h, long flowId, byte[] buf, int len, out int needed);
         // The SDP is passed as a null-terminated UTF-8 byte array (LPUTF8Str does not exist in .NET Framework).
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_set_receiver_sdp(IntPtr h, long flowId, byte[] sdpUtf8);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_get_receiver_sdp(IntPtr h, long flowId, byte[] buf, int len, out int needed);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_set_flow_output_address(IntPtr h, long flowId, ulong connector, byte[] addressUtf8);
+        [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_get_flow_output_address(IntPtr h, long flowId, ulong connector, byte[] buf, int len, out int needed);
         [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int bm_enable_flow(IntPtr h, long flowId, int enable);
     }
 
@@ -161,6 +191,32 @@ namespace SdpManager.Decklink
             byte[] bytes = Encoding.UTF8.GetBytes(sdp + "\0"); // null terminator for the C side
             int rc = Native.bm_set_receiver_sdp(decklinkDevice, flowId, bytes);
             if (rc != 0) throw new BmException("bm_set_receiver_sdp", rc);
+        }
+
+        /// <summary>Input (receiver) flow: reads the currently configured peer SDP.</summary>
+        public string GetReceiverSdp(long flowId)
+        {
+            return ReadString(delegate (byte[] b, int l, int[] n)
+            {
+                return Native.bm_get_receiver_sdp(decklinkDevice, flowId, b, l, out n[0]);
+            }, "bm_get_receiver_sdp");
+        }
+
+        /// <summary>Output (sender) flow: sets the destination address ("ip:port") and verifies it by reading it back.</summary>
+        public void SetFlowOutputAddress(long flowId, string address, ulong connector = 0)
+        {
+            byte[] bytes = Encoding.UTF8.GetBytes(address + "\0"); // null terminator for the C side
+            int rc = Native.bm_set_flow_output_address(decklinkDevice, flowId, connector, bytes);
+            if (rc != 0) throw new BmException("bm_set_flow_output_address", rc);
+        }
+
+        /// <summary>Output (sender) flow: reads the currently configured destination address.</summary>
+        public string GetFlowOutputAddress(long flowId, ulong connector = 0)
+        {
+            return ReadString(delegate (byte[] b, int l, int[] n)
+            {
+                return Native.bm_get_flow_output_address(decklinkDevice, flowId, connector, b, l, out n[0]);
+            }, "bm_get_flow_output_address");
         }
 
         public void EnableFlow(long flowId, bool enable)

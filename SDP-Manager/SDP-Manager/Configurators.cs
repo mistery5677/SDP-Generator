@@ -1,6 +1,7 @@
 using Newtonsoft.Json;
 using SdpManager.Decklink; // BmBridge.cs
 using System;
+using System.Collections.Generic;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json.Serialization;
@@ -37,31 +38,115 @@ namespace SdpManager
 
     public static class Configurators
     {
+        // Receiver flow settings (peer SDP / enabled state) live as long as the
+        // application keeps the DeckLink device open, so hold one device per board
+        // until the user exits the app.
+        static readonly Dictionary<int, DecklinkDevice> heldReceivers = new Dictionary<int, DecklinkDevice>();
+        static bool nativeInitialized;
+
+        static void EnsureNativeInit()
+        {
+            if (!nativeInitialized)
+            {
+                DecklinkDevice.Init();
+                nativeInitialized = true;
+            }
+        }
+
+        public static bool NativeReceiverActive
+        {
+            get { return heldReceivers.Count > 0; }
+        }
+
+        public static void ReleaseNative()
+        {
+            foreach (KeyValuePair<int, DecklinkDevice> kv in heldReceivers)
+            {
+                if (kv.Value != null) kv.Value.Dispose();
+            }
+            heldReceivers.Clear();
+
+            if (nativeInitialized)
+            {
+                DecklinkDevice.Shutdown();
+                nativeInitialized = false;
+            }
+        }
+
+        // Lists every DeckLink board installed on this machine using the native API.
+        public static IReadOnlyList<DeviceInfo> ListBoards()
+        {
+            EnsureNativeInit();
+            return DecklinkDevice.ListDevices();
+        }
+
+        // Lists the IP flows exposed by a given board index.
+        public static IReadOnlyList<FlowInfo> ListFlows(int deviceIndex)
+        {
+            EnsureNativeInit();
+            DecklinkDevice held;
+            if (heldReceivers.TryGetValue(deviceIndex, out held))
+            {
+                return held.ListFlows();
+            }
+            using (DecklinkDevice device = DecklinkDevice.Open(deviceIndex))
+            {
+                return device.ListFlows();
+            }
+        }
+
         // Native flow configuration
         public static void ConfigureNative(FlowConfig config)
         {
-            DecklinkDevice.Init();
+            DecklinkDevice device = null;
+            bool disposeDevice = false;
             try
             {
-                using (DecklinkDevice device = DecklinkDevice.Open(config.DeviceIndex))
-                {
-                    Console.WriteLine("Device: " + device.Name);
+                EnsureNativeInit();
 
-                    if (config.Role == FlowRole.Receiver)
+                DecklinkDevice held;
+                if (heldReceivers.TryGetValue(config.DeviceIndex, out held))
+                {
+                    device = held;
+                }
+                else
+                {
+                    device = DecklinkDevice.Open(config.DeviceIndex);
+                    disposeDevice = true;
+                }
+
+                Console.WriteLine("Device: " + device.Name);
+
+                if (config.Role == FlowRole.Receiver)
+                {
+                    // Write the peer SDP (the DLL reads it back, normalizes line
+                    // endings, and throws if the content differs), then start the flow.
+                    device.SetReceiverSdp(config.SdkFlowId, config.Sdp);
+                    device.EnableFlow(config.SdkFlowId, true);
+                    Console.WriteLine("Receiver SDP applied and verified (media port " + config.Port + "); flow enabled.");
+
+                    // Keep the device open so the receiver configuration stays active
+                    // while you configure more flows or test this one.
+                    if (disposeDevice)
                     {
-                        // Write the peer SDP (the DLL reads it back and throws on mismatch), then start the flow.
-                        device.SetReceiverSdp(config.SdkFlowId, config.Sdp);
-                        device.EnableFlow(config.SdkFlowId, true);
-                        Console.WriteLine("Receiver SDP applied and verified; flow enabled.");
+                        heldReceivers[config.DeviceIndex] = device;
+                        disposeDevice = false;
                     }
-                    else
-                    {
-                        // The SDK documentation describes READING the sender's SDP. Setting a sender's
-                        // multicast address/port natively still needs to be checked in the SDK settings list.
-                        string sdp = device.GetSenderSdp(config.SdkFlowId);
-                        Console.WriteLine("SDP currently offered by the sender flow:");
-                        Console.WriteLine(sdp);
-                    }
+                }
+                else
+                {
+                    // Sender flows cannot have their SDP written; the destination address is
+                    // configured on the card's Ethernet connector, then the flow is enabled.
+                    string address = config.MulticastIp + ":" + config.Port;
+                    device.SetFlowOutputAddress(config.SdkFlowId, address);
+                    string applied = device.GetFlowOutputAddress(config.SdkFlowId);
+                    Console.WriteLine("Sender flow destination address set to " + applied + " and saved.");
+                    device.EnableFlow(config.SdkFlowId, true);
+                    Console.WriteLine("Sender flow enabled.");
+
+                    string sdp = device.GetSenderSdp(config.SdkFlowId);
+                    Console.WriteLine("SDP currently offered by the sender flow:");
+                    Console.WriteLine(sdp);
                 }
             }
             catch (BmException ex)
@@ -70,7 +155,7 @@ namespace SdpManager
             }
             finally
             {
-                DecklinkDevice.Shutdown();
+                if (disposeDevice && device != null) device.Dispose();
             }
         }
 

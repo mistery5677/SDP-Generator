@@ -47,11 +47,39 @@ static int CopyOut(const std::string& s, char* buf, int bufLen, int* needed) {
     return BM_OK;
 }
 
-static std::string StripCR(std::string s) {
+// The card normalizes line endings and drops the trailing newline when it stores
+// the peer SDP, so compare the content without CRs or trailing whitespace.
+static std::string NormalizeSdp(std::string s) {
     std::string r;
-    for (char c : s) if (c != '\r') r.push_back(c);
-    while (!r.empty() && (r.back() == '\n' || r.back() == ' ')) r.pop_back();
+    for (char c : s) {
+        if (c == '\r') continue;
+        r.push_back(c);
+    }
+    while (!r.empty() && (r.back() == '\n' || r.back() == ' ' || r.back() == '\t')) r.pop_back();
     return r;
+}
+
+static std::string Trim(const std::string& s) {
+    size_t begin = 0, end = s.size();
+    while (begin < end && (s[begin] == ' ' || s[begin] == '\t' || s[begin] == '\r' || s[begin] == '\n')) begin++;
+    while (end > begin && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n')) end--;
+    return s.substr(begin, end - begin);
+}
+
+static bool GetFlowTypeAndDirection(IDeckLinkIPFlow* f, int64_t* type, int64_t* direction) {
+    if (!f) return false;
+    IDeckLinkIPFlowAttributes* a = nullptr;
+    if (f->QueryInterface(IID_IDeckLinkIPFlowAttributes, (void**)&a) != S_OK) return false;
+
+    int64_t t = -1, d = -1;
+    bool ok = a->GetInt(bmdDeckLinkIPFlowType, &t) == S_OK &&
+              a->GetInt(bmdDeckLinkIPFlowDirection, &d) == S_OK;
+    a->Release();
+    if (ok) {
+        if (type) *type = t;
+        if (direction) *direction = d;
+    }
+    return ok;
 }
 
 // Returns the flow (caller must Release) or nullptr.
@@ -228,12 +256,159 @@ BM_API int bm_set_receiver_sdp(BmDeviceHandle h, int64_t flowId, const char* sdp
             // The card may report success but keep the old SDP: read it back and compare.
             BSTR back = nullptr;
             if (set->GetString(bmdDeckLinkIPFlowPeerSDP, &back) == S_OK) {
-                bool same = StripCR(ToUtf8(back)) == StripCR(sdpUtf8);
+                bool same = NormalizeSdp(ToUtf8(back)) == NormalizeSdp(sdpUtf8);
                 SysFreeString(back);
                 rc = same ? BM_OK : BM_E_MISMATCH;
             }
         }
         set->Release();
+    }
+    f->Release();
+    return rc;
+}
+
+BM_API int bm_get_receiver_sdp(BmDeviceHandle h, int64_t flowId, char* buf, int bufLen, int* needed) {
+    BmDevice* d = (BmDevice*)h;
+    if (!d) return BM_E_ARG;
+    IDeckLinkIPFlow* f = GetFlow(d, flowId);
+    if (!f) return BM_E_NO_FLOW;
+
+    int rc = BM_E_FAIL;
+    IDeckLinkIPFlowSetting* set = nullptr;
+    if (f->QueryInterface(IID_IDeckLinkIPFlowSetting, (void**)&set) == S_OK) {
+        BSTR val = nullptr;
+        if (set->GetString(bmdDeckLinkIPFlowPeerSDP, &val) == S_OK) {
+            std::string s = ToUtf8(val);
+            SysFreeString(val);
+            rc = CopyOut(s, buf, bufLen, needed);
+        }
+        set->Release();
+    }
+    f->Release();
+    return rc;
+}
+
+static bool GetOutputAddressConfigId(IDeckLinkIPFlow* f, BMDDeckLinkConfigurationID* id) {
+    int64_t type = -1, dir = -1;
+    if (!GetFlowTypeAndDirection(f, &type, &dir)) return false;
+    if (dir != (int64_t)bmdDeckLinkIPFlowDirectionOutput) return false;
+    switch (type) {
+    case bmdDeckLinkIPFlowTypeVideo:     *id = bmdDeckLinkConfigParamEthernetVideoOutputAddress; return true;
+    case bmdDeckLinkIPFlowTypeAudio:     *id = bmdDeckLinkConfigParamEthernetAudioOutputAddress; return true;
+    case bmdDeckLinkIPFlowTypeAncillary: *id = bmdDeckLinkConfigParamEthernetAncillaryOutputAddress; return true;
+    default: return false;
+    }
+}
+
+static HRESULT ApplyOutputAddress(IDeckLinkConfiguration* cfg, BMDDeckLinkConfigurationID cfgId,
+                                  ULONGLONG connector, const std::string& value, std::string* readback) {
+    std::wstring w = ToWide(value.c_str());
+    BSTR in = SysAllocString(w.c_str());
+    HRESULT hr = cfg->SetStringWithParam(cfgId, connector, in);
+    SysFreeString(in);
+    if (readback) readback->clear();
+    if (SUCCEEDED(hr)) {
+        BSTR back = nullptr;
+        if (cfg->GetStringWithParam(cfgId, connector, &back) == S_OK) {
+            *readback = Trim(ToUtf8(back));
+            SysFreeString(back);
+        } else {
+            hr = E_FAIL;
+        }
+    }
+    return hr;
+}
+
+BM_API int bm_set_flow_output_address(BmDeviceHandle h, int64_t flowId, uint64_t connector, const char* addressUtf8) {
+    BmDevice* d = (BmDevice*)h;
+    if (!d || !addressUtf8 || !*addressUtf8) return BM_E_ARG;
+    IDeckLinkIPFlow* f = GetFlow(d, flowId);
+    if (!f) return BM_E_NO_FLOW;
+
+    BMDDeckLinkConfigurationID cfgId;
+    if (!GetOutputAddressConfigId(f, &cfgId)) {
+        f->Release();
+        return BM_E_ARG; // not a known output/sender flow
+    }
+
+    int rc = BM_E_FAIL;
+    IDeckLinkConfiguration* cfg = nullptr;
+    if (d->dl->QueryInterface(IID_IDeckLinkConfiguration, (void**)&cfg) == S_OK) {
+        const std::string target = Trim(std::string(addressUtf8));
+        const ULONGLONG conn = (ULONGLONG)connector;
+
+        // Remember the previous value so a failed update can be rolled back.
+        std::string previous;
+        {
+            BSTR prev = nullptr;
+            if (cfg->GetStringWithParam(cfgId, conn, &prev) == S_OK) {
+                previous = Trim(ToUtf8(prev));
+                SysFreeString(prev);
+            }
+        }
+
+        std::string got;
+        HRESULT hr = ApplyOutputAddress(cfg, cfgId, conn, target, &got);
+        bool applied = SUCCEEDED(hr) && got == target;
+
+        // Some driver versions accept SetStringWithParam (S_OK) but ignore it when
+        // only the port changes while the IP stays the same. Force an IP change
+        // with a temporary multicast address on the same port, then re-apply target.
+        if (!applied && SUCCEEDED(hr)) {
+            size_t colon = target.find(':');
+            std::string portPart = colon == std::string::npos ? std::string() : target.substr(colon);
+            std::string temporary = "239.255.255.254" + portPart;
+            if (target.rfind(temporary, 0) == 0) temporary = "239.255.255.253" + portPart;
+
+            std::string tmpReadback;
+            HRESULT hrTmp = ApplyOutputAddress(cfg, cfgId, conn, temporary, &tmpReadback);
+            if (SUCCEEDED(hrTmp) && tmpReadback == temporary) {
+                hr = ApplyOutputAddress(cfg, cfgId, conn, target, &got);
+                applied = SUCCEEDED(hr) && got == target;
+            }
+
+            // Do not leave the card on the temporary address if target failed.
+            if (!applied && !previous.empty()) {
+                std::string restoreReadback;
+                ApplyOutputAddress(cfg, cfgId, conn, previous, &restoreReadback);
+            }
+        }
+
+        if (applied) {
+            // Configuration changes are reverted when the interface is released
+            // unless they are written to preferences.
+            if (cfg->WriteConfigurationToPreferences() == S_OK) rc = BM_OK;
+        } else if (SUCCEEDED(hr)) {
+            rc = BM_E_MISMATCH;
+        }
+        cfg->Release();
+    }
+    f->Release();
+    return rc;
+}
+
+BM_API int bm_get_flow_output_address(BmDeviceHandle h, int64_t flowId, uint64_t connector, char* buf, int bufLen, int* needed) {
+    BmDevice* d = (BmDevice*)h;
+    if (!d) return BM_E_ARG;
+    IDeckLinkIPFlow* f = GetFlow(d, flowId);
+    if (!f) return BM_E_NO_FLOW;
+
+    BMDDeckLinkConfigurationID cfgId;
+    if (!GetOutputAddressConfigId(f, &cfgId)) {
+        f->Release();
+        return BM_E_ARG;
+    }
+
+    int rc = BM_E_FAIL;
+    IDeckLinkConfiguration* cfg = nullptr;
+    if (d->dl->QueryInterface(IID_IDeckLinkConfiguration, (void**)&cfg) == S_OK) {
+        BSTR val = nullptr;
+        if (cfg->GetStringWithParam(cfgId, (ULONGLONG)connector, &val) == S_OK) {
+            std::string s = ToUtf8(val);
+            SysFreeString(val);
+            rc = CopyOut(s, buf, bufLen, needed);
+        }
+        cfg->Release();
     }
     f->Release();
     return rc;

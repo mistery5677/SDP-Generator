@@ -56,6 +56,34 @@ namespace SDP_Manager
             "a=mediaclk:direct=0\r\n" +
             "a=ts-refclk:ptp=IEEE1588-2008:{{ptp_clock}}\r\n";
 
+        // Built-in ST 2110-40 ancillary template (matches DeckLink IP output flows).
+        public const string AncillaryTemplate =
+            "v=0\r\n" +
+            "o=- {{session_id}} {{session_version}} IN IP4 {{source_ip}}\r\n" +
+            "s={{stream_name}}\r\n" +
+            "t=0 0\r\n" +
+            "m=video {{port}} RTP/AVP 98\r\n" +
+            "c=IN IP4 {{multicast_ip}}/{{ttl}}\r\n" +
+            "a=source-filter: incl IN IP4 {{multicast_ip}} {{source_ip}}\r\n" +
+            "a=rtpmap:98 smpte291/90000\r\n" +
+            "a=fmtp:98 00000000\r\n" +
+            "a=ts-refclk:ptp=IEEE1588-2008:{{ptp_clock}}\r\n" +
+            "a=mediaclk:direct=0\r\n";
+
+        // Built-in ST 2110-30 audio template (matches DeckLink IP output flows).
+        public const string AudioTemplate =
+            "v=0\r\n" +
+            "o=- {{session_id}} {{session_version}} IN IP4 {{source_ip}}\r\n" +
+            "s={{stream_name}}\r\n" +
+            "t=0 0\r\n" +
+            "m=audio {{port}} RTP/AVP 97\r\n" +
+            "c=IN IP4 {{multicast_ip}}/{{ttl}}\r\n" +
+            "a=source-filter: incl IN IP4 {{multicast_ip}} {{source_ip}}\r\n" +
+            "a=rtpmap:97 L24/48000/16\r\n" +
+            "a=ptime:0.125\r\n" +
+            "a=ts-refclk:ptp=IEEE1588-2008:{{ptp_clock}}\r\n" +
+            "a=mediaclk:direct=0\r\n";
+
         /// <summary>Reads the template file; creates it with the default content if it does not exist.</summary>
         public static string LoadTemplate(string path)
         {
@@ -66,6 +94,25 @@ namespace SDP_Manager
                 Console.WriteLine("Edit it to match your video format if needed.");
             }
             return File.ReadAllText(path);
+        }
+
+        /// <summary>
+        /// Receiver native mode: audio/ancillary flows must use their own SDP essence
+        /// format, not the video template file. Video keeps using the editable file.
+        /// </summary>
+        public static string LoadReceiverTemplate(int rawFlowType, string videoTemplatePath)
+        {
+            switch (rawFlowType)
+            {
+                case 1: // audio
+                    Console.WriteLine("Using built-in ST 2110-30 audio SDP template.");
+                    return AudioTemplate;
+                case 2: // ancillary
+                    Console.WriteLine("Using built-in ST 2110-40 ancillary SDP template.");
+                    return AncillaryTemplate;
+                default: // video
+                    return LoadTemplate(videoTemplatePath);
+            }
         }
 
         /// <summary>Replaces every {{key}} and fails if any placeholder is left.</summary>

@@ -58,4 +58,15 @@ BM_API int  bm_get_sender_sdp(BmDeviceHandle h, int64_t flowId, char* buf, int b
 // Input (receiver) flow: writes the peer SDP, then reads it back to verify.
 BM_API int  bm_set_receiver_sdp(BmDeviceHandle h, int64_t flowId, const char* sdpUtf8);
 
+// Input (receiver) flow: reads the currently configured peer SDP.
+BM_API int  bm_get_receiver_sdp(BmDeviceHandle h, int64_t flowId, char* buf, int bufLen, int* needed);
+
+// Output (sender) flow: sets the destination address ("<ip>:<port>") on the
+// ETH connector identified by 'connector' and persists it to preferences.
+// The config item (video/audio/ancillary) is chosen from the flow's type.
+BM_API int  bm_set_flow_output_address(BmDeviceHandle h, int64_t flowId, uint64_t connector, const char* addressUtf8);
+
+// Output (sender) flow: reads the currently configured destination address.
+BM_API int  bm_get_flow_output_address(BmDeviceHandle h, int64_t flowId, uint64_t connector, char* buf, int bufLen, int* needed);
+
 BM_API int  bm_enable_flow(BmDeviceHandle h, int64_t flowId, int enable);
